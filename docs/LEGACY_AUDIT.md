@@ -191,9 +191,22 @@ Items with no executor link (the general steps and presets, §5.1) are listed in
   (`ControlFlowFlatten`), function wrapping (`WrapInFunction`), local proxies
   (`ProxifyLocals`), dead code (`DeadWeave`), `AddVararg`, `Watermark`, `WatermarkCheck`,
   `Vmify`, `BytecodeVm`, `AntiTamper`.
-- Presets: Minify, Fast, Vmify, Safe, Medium, Strong, Ultra, Fortress, Paranoid
-  (`PRESETS`, L2592). Only Minify, Fast, Vmify, Safe, Medium, Strong, Ultra, Fortress, Paranoid
-  are listed in the code; which are reachable without `PROMETHEUS_DEV` is shown in §4.1.
+- Presets, handled in two separate ways:
+  - **Presets as internal objects** [confirmed]: nine names are defined in the source
+    (`PRESETS`, L2592: Minify, Fast, Vmify, Safe, Medium, Strong, Ultra, Fortress, Paranoid),
+    along with the fallback order (`FALLBACK_CHAIN`, L2593), a Lua-side `presets` module
+    in the bundle, and the `preset` argument of `obfuscate` (L3338). These exist inside the
+    program regardless of CLI flags.
+  - **Selecting a preset through the CLI** [confirmed]: the `--preset` option is registered
+    only when `PROMETHEUS_DEV` is set (L8756, see §4.1). Without that variable, the user
+    cannot name a preset on the command line.
+  - **Auto mode** [confirmed]: the default `--preset Auto` (L9198, L9216) calls
+    `analyze_auto` (L2788), which picks a preset or derives a custom step chain labelled
+    "Hardened (no VM)" or "Hardened (no VM, no wrap)". The exact selection rules were not
+    traced in full: `not verified`.
+  - **Custom chains** [confirmed]: `--steps` and `--config` build a step chain directly
+    (L9198–9212). They are not gated by `PROMETHEUS_DEV`. Which preset-equivalent chains
+    the CLI can reach without the variable: `not verified` beyond Auto mode.
 - Custom step chains (`--steps`, `--config`), step aliases (`STEP_ALIASES` L2980).
 - Seeded builds (`--seed`, `_next_seed` L3485).
 - Output size budget (`size_budget_for` L3331, `LEAN_LADDER` L3314).
