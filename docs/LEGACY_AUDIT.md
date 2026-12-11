@@ -1,244 +1,316 @@
 # Legacy audit: `obfuscation(1).txt`
 
-Scope: a read-only audit of the legacy single-file Python obfuscator (9,889 lines, ~588 KB).
-No code from the legacy file was executed and no selftests were run. Anything
-marked **not verified** was only inferred from reading the source.
+Status: **read-only audit**. The legacy file was read, not executed. No selftests were run,
+no measurements were taken, and no code was changed. Anything not checked is marked
+`not verified`.
 
-Source file attached by the user: `obfuscation.txt` (copy kept outside the repo in `/tmp/arena-coding-uploads/`).
-This audit does not change any code.
+Source: `obfuscation.txt` (9,889 lines, ~588 KB), kept outside the repo in `/tmp/arena-coding-uploads/`.
 
----
-
-## 1. Scope decision that shapes this audit
-
-The user asked for an audit only. The user also said the new engine's primary target is
-Roblox executor scripts. This audit therefore records executor-specific features in the
-legacy file as **out of scope for migration**, pending a decision by the user. It does not
-design, extend, or explain how those features work.
+Labels used below:
+- **[confirmed]** – read directly in the source (line numbers given).
+- **[inferred]** – reasoned from the source, not executed.
+- **[recommendation]** – a proposal for the new project, not a decision.
+- `not verified` – not checked; do not rely on it.
 
 ---
 
-## 2. Architecture (as found)
+## 0. Target environment
 
-The file is a Python CLI wrapped around an embedded Lua engine (a port of the Prometheus
-obfuscator). Layers, top to bottom:
+The primary target of the new project is **Roblox executor scripts**. Executor-related
+features of the legacy file are therefore analysed in §4, not excluded. Classification
+in §4 is about compatibility with that target, not about whether the feature exists.
 
-1. **CLI** (`build_parser` ~L8730, `main` L9839): argparse with about 60 options. `main`
-   dispatches to `process_file` (L9068) per input, or to `run_selftest`, `list_steps`,
-   `list_presets`, or the build-job child process (`--__build-job`).
-2. **Per-file driver** (`process_file` L9068 - ~L9830): reads the file, runs the embedded
-   Luau front-end, detects target and Luau types, chooses preset/steps, calls `obfuscate`,
-   optionally runs pack, verify, fallback, and stats, and writes output.
-3. **Orchestration** (`obfuscate` L3338, `_run_pipeline` L3426): builds a config
-   (`build_steps_config`), creates a Lupa `LuaRuntime`, loads the Prometheus modules into
-   it, and runs `_BOOTSTRAP` (a Lua string at L2448) for each pass.
-4. **Embedded Lua engine** (`_BUNDLE`, L27-2447): a zlib+base64 JSON map of 87 Lua
-   modules (decoded size ~716 KB). Modules are: `prometheus.parser`, `.tokenizer`,
-   `.unparser`, `.ast`, `.scope`, `.compiler.*` (a full Lua-to-bytecode-style compiler,
-   ~200 KB), `.pipeline`, `.steps.*` (see §3), `.namegenerators.*`, plus `cli`, `config`,
-   `presets`, `logger`, `colors`, `highlightlua`, and `hotscan`.
-5. **Static analysis in Python** (regex-based): `_strip_code` (L3503), `detect_target`
+---
+
+## 1. Architecture of the legacy tool
+
+### 1.1 Layers [confirmed unless noted]
+
+1. **CLI** – `build_parser` (L8730) and `main` (L9839). About 60 options.
+   `main` dispatches to `process_file` (L9068) per input, `run_selftest`, `list_steps`,
+   `list_presets`, or the child build job (`--__build-job`, L3808).
+2. **Per-file driver** – `process_file` (L9068 to ~L9830): reads the file, runs the Luau
+   front-end, detects the target, chooses preset and steps, calls `obfuscate`, optionally
+   packs, verifies, falls back, computes stats, and writes output.
+3. **Orchestration** – `obfuscate` (L3338) and `_run_pipeline` (L3426). Builds a steps
+   config, creates a Lupa `LuaRuntime`, loads the Lua module set into it, and runs the
+   `_BOOTSTRAP` Lua string (L2448) once per pass.
+4. **Embedded Lua engine** – `_BUNDLE` (L27–2447): a zlib + base64 JSON object holding
+   87 Lua modules (~716 KB decoded). It contains a Prometheus-derived parser, tokenizer,
+   unparser, AST, scope, a compiler (`prometheus.compiler.*`), a pipeline, the step modules
+   (`prometheus.steps.*`), name generators, and helper modules (`cli`, `config`, `presets`,
+   `logger`, `colors`, `highlightlua`, `hotscan`). Origin: Prometheus-derived; the exact
+   upstream version is `not verified`.
+5. **Python-side static analysis** – regex based: `_strip_code` (L3503), `detect_target`
    (L3530), `analyze` (L3540), `analyze_auto` (L2788), `_detect_recursion` (L2638),
    `_identity_risk` (L2726), `_complexity_error` (L3288), `detect_vm_encrypt` (L9048).
-6. **Luau front-end** (L4168-5450): a hand-written Python scanner that skips comments and
-   strings, reads type annotations, and rewrites Luau-only syntax (backtick strings,
-   number literals, generics, casts) into Lua 5.1 form. Also an embedded compressed Lua
-   module `_LUAF_B64` (L4423, executed via Lupa at L4884) for the same job.
-7. **Packer** (`pack_v15` L6457, `_pack_lph` L8462, `_lph_build_shell` L8122, plus about
-   ~3,000 lines of `_lph_*` generators L6614-7744): LZ77 + base85 + custom S-box stream
-   cipher + generated loader shell. Two pack styles: `lph` and `classic`
-   (`_pack_loader` L5587, `_pack_outer` L5928).
-8. **Verification** (`verify` L4019, `_run_verifier` L3677, `_compare` L3772,
-   `_VERIFIER_RUNNER` L3641, `_verifier_source` L2580): runs original and obfuscated code
-   through a Lua runtime and compares outputs. Runtime is picked from Lupa modules
-   (`pick_runtime` L3625).
-9. **Build-with-time-limit** (`build_with_time_limit` L3827, `_run_build_job` L3808): forks
-   a child Python process (`subprocess.run([sys.executable, __file__, JOB_FLAG, ...])`)
-   to enforce a time budget.
+6. **Luau front-end** – see §2.
+7. **Packer** – `pack_v15` (L6457), `_pack_lph` (L8462), `_lph_build_shell` (L8122), the
+   `_lph_*` generators (L6614–7744), and the classic loader `_pack_loader` (L5587) and
+   `_pack_outer` (L5928). See §3 for what "lph" means.
+8. **Verification** – `verify` (L4019), `_run_verifier` (L3677), `_compare` (L3772),
+   `_VERIFIER_RUNNER` (L3641), `_verifier_source` (L2580), `pick_runtime` (L3625).
+9. **Time-limited build** – `build_with_time_limit` (L3827) starts a child Python process
+   (`subprocess.run([sys.executable, __file__, JOB_FLAG, ...])`, L3855).
 
-### Entry points (verified)
+### 1.2 Entry points [confirmed]
 
-- `python obfuscation.py [inputs...] [options]` -> `main()`.
-- `--selftest [PRESETS]` -> `run_selftest`.
-- `--list-presets`, `--list-steps` -> `list_presets()`, `list_steps()`.
-- Internal `--__build-job <file>` -> `_run_build_job` (child process only).
+- `python <tool>.py [inputs...] [options]` → `main()`.
+- `--selftest [PRESETS]` → `run_selftest` (L8705).
+- `--list-presets`, `--list-steps` → `list_presets()` (L8999), `list_steps()` (L8924).
+- `--__build-job <file>` → `_run_build_job` (child process only).
 
-### Dependencies (verified by grep)
+### 1.3 Dependencies [confirmed]
 
 - Standard library: argparse, base64, io, json, math, os, random, re, string, secrets,
   subprocess, sys, tempfile, time, zlib, pathlib.
-- Third party: `lupa` (required at import, L21-24; the file raises `SystemExit` without it).
-- Runtime-specific imports: `lupa.lua51`, `lupa.luajit21`, `lupa.luajit20`, `lupa.lua54`
-  (used only through `importlib`).
-- Subprocess to `sys.executable` (Python) in `_run_verifier` (L3689) and
+- Third party: `lupa`, imported at module top level (L21–24). Without it the file exits
+  with `SystemExit`, so even `--help` does not run.
+- Lupa runtime modules, loaded by name through `importlib`: `lupa.lua51`, `lupa.luajit21`,
+  `lupa.luajit20`, `lupa.lua54` (L3608–3625).
+- Python child processes via `sys.executable`: `_run_verifier` (L3689) and
   `build_with_time_limit` (L3855).
-- Duplicate `import re` at L4168 (already imported at L11).
+- `import re` appears twice (L11 and L4168).
 
 ---
 
-## 3. Preset and step inventory (verified)
+## 2. How Luau is handled (corrected)
 
-Presets (`PRESETS`, L2592): Minify, Fast, Vmify, Safe, Medium, Strong, Ultra, Fortress,
-Paranoid. Fallback chain (`FALLBACK_CHAIN`, L2593) and strength order (`STRENGTH_ORDER`,
-L2605) are hard-coded. Relative cost multipliers are in `PERF` (L2595) and `COST` (L2600).
+The legacy tool does **not** contain a full native Luau parser. Luau input goes through a
+preprocessing stage before the Prometheus parser sees it. [confirmed for the steps listed]
 
-Steps in the bundled Lua engine (`prometheus.steps.*`, all present in `_BUNDLE`):
-`AddVararg`, `AntiTamper`, `BytecodeVm`, `ConstantArray`, `ControlFlowFlatten`,
-`DeadWeave`, `EncryptNames`, `EncryptStrings`, `MutateExpressions`,
-`NumbersToExpressions`, `ProxifyLocals`, `SplitStrings`, `Vmify`, `Watermark`,
-`WatermarkCheck`, `WrapInFunction`.
+1. **Luau front-end, Python side** [confirmed]:
+   - `luau_front_lower` (L5113) rewrites Luau-only literal and attribute syntax into forms
+     Lua 5.1 reads the same way. Comments are not touched so line numbers stay valid.
+   - `strip_luau_types` (L5225) removes type annotations and casts. Controlled by
+     `--strip-luau-types never|auto|always`.
+   - `luau_front_check` (L5196) runs a check on the result.
+   - The scanners are character-level (`_skip_comment_or_string` L4180, `_find_type_end`
+     L4248, `_transpile_backtick` L4341), not AST based.
+2. **Luau front-end, embedded Lua module** [confirmed]: `_LUAF_B64` (L4423) is a second,
+   compressed Lua module, loaded through Lupa (L4884). Overlap with (1) is `not verified`.
+   The code says the front-end is optional: "if the embedded module cannot be built,
+   `_luau_front()` returns None and the tool behaves exactly as before" (L4419–4422).
+3. **Target detection** [confirmed]: `LUAU_MARKERS` (L3511) is a list of regexes for Luau
+   constructs (`continue`, compound assignment, `export type`, type aliases, typed locals,
+   directive comments). `detect_target` (L3530) uses these. `--target auto|lua51|luau` and
+   the shortcuts `--lua51` / `--luau` override detection.
+4. **Prometheus parser** [confirmed]: the bundled `prometheus.parser` and
+   `prometheus.tokenizer` / `prometheus.unparser` run after (1)–(2). The `--target` help
+   text calls it the "parser/unparser target". The Lua 5.1 path is the primary one; the
+   `luau` setting changes the unparser output as well. Which Luau constructs the parser
+   accepts without preprocessing is `not verified`.
 
-Step aliases (`STEP_ALIASES`, L2980) map short names such as `vm`, `enc`, `names`,
-`const`, `num`, `expr`, `split`, `cff`, `at`, `wrap`, `weave`. Settings knobs are in
-`STEP_KNOB` (L3031) and risky steps in `STEP_RISKY` (L3042).
+**Correct statement:** the legacy engine handles Lua 5.1 natively and a limited Luau subset
+after preprocessing. It is not a general Luau parser, and it does not model Lua 5.2–5.4.
 
-Feature sets are hard-coded lists: `_NO_VM_STEPS` (L2751), `_FRAME_STEPS` (L2780),
-`_NO_VM_HUGE` (L2774), and similar. These are not verified to match the presets at
-runtime; a per-preset check was not performed.
+Consequence for the new project [recommendation]: a real Luau AST (for example the official
+Luau front-end) would replace the regex and character scanners. This is a recommendation,
+not a decision, and it needs its own evaluation.
 
 ---
 
-## 4. Feature inventory
+## 3. Packer naming (corrected)
 
-### 4.1 Keep (general-purpose functionality)
+- **`lph` is this tool's own implementation, not Luraph's.** The `--pack-style lph` help text
+  says it "generates a Luraph v15-LIKE" structure [confirmed, L8822]. It is a re-creation in
+  the style of Luraph v15 by the legacy author, and it is not original Luraph code.
+- **Not verified:** how closely `lph` output resembles real Luraph v15 output. No comparison
+  was made, and no claim about detection resistance or protection strength is made here.
+- `pack_v15` (L6457) is the function name for the default pack mode. "v15" in the name refers
+  to the same style, not to official Luraph code.
+- `classic` (`--pack-style classic`) is a second, older loader shape (`_pack_loader`,
+  L5587). Its relation to `lph` is `not verified`.
 
-- Lua 5.1 and Luau parsing via a Lua-based tokenizer/parser/unparser (Prometheus engine).
-- Luau type stripping (`strip_luau_types` L5225, `--strip-luau-types never|auto|always`).
-- Luau-to-Lua 5.1 normalisation (`luau_front_lower` L5113, `luau_front_check` L5196).
-- Target detection (`detect_target` L3530, `--target auto|lua51|luau`).
-- Steps: names, strings, constant array, number expressions, expression mutation,
-  split strings, control-flow flattening, wrap in function, proxify locals, dead code.
-- Presets Minify through Fortress and their step chains (`--steps`, `--config`).
-- Fixed-seed reproducible builds (`--seed`, `_next_seed` L3485).
-- Output size budget logic (`size_budget_for` L3331, `LEAN_LADDER` L3314).
-- Static analysis report (`--analyze`, `analyze`, `analyze_auto`).
-- Stats (`--stats`, `collect_stats` L4110).
+---
+
+## 4. Executor-related features: classification
+
+Context: the new project targets Roblox executor scripts (§0). The table classifies each
+legacy feature by compatibility with that target. Compatibility is judged from the
+legacy source and help text only.
+
+### 4.1 Gating [confirmed]
+
+Only four options are registered under `if os.environ.get("PROMETHEUS_DEV"):` (L8755):
+`--preset`, `--budget`, `--xeno`, and `--paid`. Without the variable set, these flags do not
+exist and argparse rejects them. The help text in the non-dev branch says "weak presets
+(Fast/Safe/Medium/...) and executor profiles were removed" (L8745–8747).
+
+So `--xeno` and `--paid` are developer-only options. All other executor-related options in
+§4.2 are registered unconditionally.
+
+### 4.2 Classification table
+
+Categories:
+- **A – incompatible with the target**: the feature works against the stated target.
+- **B – needs a separate decision**: the feature touches executor behaviour in a way that
+  cannot be judged as useful without a discussion of intended use. Not designed here.
+- **C – neutral**: not tied to any execution environment (none of the executor features
+  fall here).
+
+| Feature | Source | Category | Notes |
+|---|---|---|---|
+| `--anti-executor` | L8862 | **A** | Its own help text says it fails the build when typical executor globals are present and is for scripts "that must not run inside an executor" [confirmed]. It is the opposite of the stated target. Only active for the Luau target, off by default. |
+| `--xeno` | L8762, gated by `PROMETHEUS_DEV` | **B** | Help: "weak-executor profile (lightest hardened chain)" [confirmed]. Names a specific executor. Needs a decision. |
+| `--paid` | L8764, gated by `PROMETHEUS_DEV` | **B** | Help: "paid-executor profile (unlimited budget)" [confirmed]. Needs a decision. |
+| `--shield soteria` | L8883 | **B** | Help text describes a runtime preamble with environment probes and honeypot globals [confirmed]. Opt-in in the legacy code. |
+| `--shield classic` | L8883 (default) | **B** | Help: tamper checks and an error prelude [confirmed]. Default in the legacy code. |
+| Decoy and bait generators (`_lph_gen_decoys` L7419, `_pack_bait_script` L6418, `_lph_gen_ai_bait` L7695) | source | **B** | Generated code meant to mislead readers or analysers. Purpose and effect in a real executor `not verified`. |
+| Host gating (`_lph_gen_hostgate` L7307, `_pack_loader_gate` L6285, `resolve_pack_gate` L6373) | source | **B** | Conditional execution based on host state [inferred from name and structure]. |
+| Anti-tamper in packer (`_lph_gen_antitamper` L7199) | source | **B** | Tamper checks in generated output [confirmed by name; behaviour `not verified`]. |
+| `--decoys`, `--mix`, `--fake-noise`, `--no-decoy-guard` | L8867–8882 | **B** | Options controlling the decoy and noise generators above [confirmed]. |
+| `--brand`, `--discord`, `--no-brand` | L8808–8851 | **B** | Branding comment with a default nickname and Discord link [confirmed]. Not a runtime feature, but a default that the user must decide on. |
+
+Items in category **B** are not recommended as features of the new project until the user
+decides, with a stated rationale, whether they belong to the target. This document does not
+design, extend, or evaluate their effectiveness.
+
+Items with no executor link (the general steps and presets, §5.1) are listed in §5.
+
+### 4.3 What this means in practice
+
+- The legacy file contains an explicit mechanism for refusing execution in executors
+  (`--anti-executor`). That mechanism cannot be carried over unchanged into a project whose
+  primary target is executor scripts.
+- Most other executor-linked features are category B. The decision is the user's. The audit
+  does not recommend keeping, dropping, or extending them.
+
+---
+
+## 5. Feature inventory (non-executor)
+
+### 5.1 General features [confirmed in source; quality `not verified`]
+
+- Lua 5.1 and Luau input via the preprocessing in §2 and the bundled Prometheus parser.
+- Luau type stripping (`--strip-luau-types`).
+- Target detection and override (`--target`, `--lua51`, `--luau`).
+- Steps: names (`EncryptNames`), strings (`EncryptStrings`), constant array
+  (`ConstantArray`), number expressions (`NumbersToExpressions`), expression mutation
+  (`MutateExpressions`), string splitting (`SplitStrings`), control-flow flattening
+  (`ControlFlowFlatten`), function wrapping (`WrapInFunction`), local proxies
+  (`ProxifyLocals`), dead code (`DeadWeave`), `AddVararg`, `Watermark`, `WatermarkCheck`,
+  `Vmify`, `BytecodeVm`, `AntiTamper`.
+- Presets: Minify, Fast, Vmify, Safe, Medium, Strong, Ultra, Fortress, Paranoid
+  (`PRESETS`, L2592). Only Minify, Fast, Vmify, Safe, Medium, Strong, Ultra, Fortress, Paranoid
+  are listed in the code; which are reachable without `PROMETHEUS_DEV` is shown in §4.1.
+- Custom step chains (`--steps`, `--config`), step aliases (`STEP_ALIASES` L2980).
+- Seeded builds (`--seed`, `_next_seed` L3485).
+- Output size budget (`size_budget_for` L3331, `LEAN_LADDER` L3314).
+- Static analysis (`--analyze`), statistics (`--stats`, `collect_stats` L4110).
 - Verification by differential execution (`--verify`, `verify` L4019, `_compare` L3772).
-- Pass repetition (`--passes N`) and reparse check (`--no-reparse` to skip).
+- Pass repetition (`--passes`), reparse check (`--no-reparse` to skip).
 
-### 4.2 Keep, but re-check design
+### 5.2 Keep, but re-check design
 
-- Multi-pass pipeline (`--passes`): each pass re-creates the Lua runtime (see §5).
+- Multi-pass pipeline (see §6, item 1).
 - Name generators (`MangledShuffled`, `Mangled`, `Il`, `Number`, `Confuse`). `Il` is
-  excluded from auto mode for size reasons (see comment at `obfuscate`).
-- Packer `v15` (`pack_v15`) and `classic` style. Heavy and tied to the legacy loader format.
+  excluded from auto mode, per a comment at L3292 area of `obfuscate` [confirmed].
+- Packer modes `lph` and `classic` (see §3). Heavy and tied to the legacy loader format.
 - Complexity guard (`_complexity_error` L3288) and CFF budget (`_cff_budget` L3279).
 
-### 4.3 Executor-specific or deployment-specific: out of scope pending user decision
+### 5.3 Possibly unused code (not removed)
 
-These features exist in the legacy file and are not migrated. The user's stated primary
-target is Roblox executor scripts, so these need an explicit decision before any work.
-
-- `--xeno` and `--paid` executor profiles (mutually exclusive, L8762-8765).
-- `--anti-executor` (L8862): fails the build when executor globals are present; help text
-  says it is for scripts "that must not run inside an executor".
-- `--shield soteria` (L8883): a runtime preamble with environment probes and honeypot
-  globals, marked in the help text as loud and opt-in.
-- AI-bait and decoy generators: `_lph_gen_ai_bait` (L7695), `_pack_bait_script` (L6418),
-  `_lph_gen_decoys` (L7419), `_lph_gen_hostgate` (L7307).
-- Anti-tamper and host gating in the packer: `_lph_gen_antitamper` (L7199),
-  `_lph_gen_tail` (L7495), and `_pack_loader_gate` (L6285).
-- Branding defaults: `--brand Neverluse` and `--discord <URL>` (L8808-8811) are embedded
-  in every output unless `--no-brand` is passed. These are a configuration choice.
-
-### 4.4 Remove candidates (not removed; need call graph and tests first)
-
-- `COST_AWARE = False` (L2590) is referenced 7 times. Usage not verified in detail.
-- `--analyze` vs `analyze_auto` overlap. Not verified which path is the live one.
-- `lph_arith_encode` (L7911): referenced only via the `LphRangeEnc` class (2 refs in total).
-  Not verified whether it is live.
-
-Per the spec, nothing is removed without a call graph and a test that proves it unused.
+Nothing is confirmed unused. Each item below needs a call graph and tests before any
+decision:
+- `COST_AWARE = False` (L2590), 7 references, live use `not verified`.
+- `--analyze` path vs `analyze_auto` (L2788): which one is live `not verified`.
+- `lph_arith_encode` (L7911), referenced via the `LphRangeEnc` class (2 references in total)
+  `not verified`.
+- `_CAPTURE_NOTE` (L2758) `not verified`.
 
 ---
 
-## 5. Defects and bottlenecks (verified by reading)
+## 6. Defects and bottlenecks
 
-1. **New Lua runtime per pass.** `_run_pipeline` creates `LuaRuntime(...)` inside the
-   `for pass_index` loop (L3431). Each pass also re-executes `_BOOTSTRAP`.
-2. **Module bundle decoded repeatedly.** `_load_modules()` decodes and JSON-parses the
-   ~716 KB bundle. It is called in `obfuscate` as a default (L3348), in `_run_build_job`
-   (L3816), in `verify`'s probe path (L3885), and once in `main` (L9869) and
-   `list_presets` (L9001). The result is passed down in some paths and not others.
-3. **Verifier spawns a Python subprocess per run.** `_run_verifier` (L3677-3689) writes
-   `runner.py` and `core.py` to a temp dir and runs `sys.executable` for each verification.
-   Combined with `build_with_time_limit` (L3855), which forks a whole Python child for each
-   build, this is expensive on every file.
-4. **Verifier source is compressed twice.** `_verifier_source` (L2580) decodes a separate
-   zlib/base64 blob at each call.
-5. **Luau front-end is regex/hand-scanner based.** Analysis of syntax is done with
-   character-level scanners (`_skip_comment_or_string` L4180, `_find_type_end` L4248,
-   `_transpile_backtick` L4341), not from the AST. This is a correctness risk for Luau.
-6. **Two Luau front-ends.** The Python scanner (L4168-5450) and the embedded Lua module
-   `_LUAF_B64` (L4423) both normalise Luau. Their coverage overlaps; this is not verified
-   for differences.
-7. **Duplicated import** of `re` at L4168.
-8. **Dead-looking compile-time constants**: `COST_AWARE` and `_CAPTURE_NOTE` (L2758) are
-   present but their live use was not verified.
-9. **Monolith.** One file of ~9,900 lines, with about 3,000 lines of packer generators
-   and about 5,000 lines of Luau front-end and CLI code.
-10. **Hard `lupa` dependency at import time** (L21-24). The file cannot even show `--help`
-    without `lupa`. (Verified: the import is at module top level.)
-11. **Recursion and identity analysis use regex** (`_AUTO_*` patterns L2607-2784).
-    Not verified for false positives.
+Items are from reading the source. Impact is `not measured`.
+
+1. **New Lua runtime per pass** [confirmed]: `_run_pipeline` creates `LuaRuntime(...)` inside
+   the `for pass_index` loop (L3431) and re-executes `_BOOTSTRAP`.
+2. **Module bundle decoded repeatedly** [confirmed]: `_load_modules()` (L3251) decodes and
+   parses the bundle. It is called from `obfuscate` as a default (L3348), `_run_build_job`
+   (L3816), `verify`'s probe path (L3885), `list_presets` (L9001), and `main` (L9869). Some
+   paths pass the result down and some do not. Cost: `not measured`.
+3. **Python child process per verification run** [confirmed]: `_run_verifier` (L3677–3689)
+   writes `runner.py` and `core.py` to a temp directory and runs `sys.executable`.
+   `build_with_time_limit` (L3855) also starts a child Python process per build. Cost:
+   `not measured`.
+4. **Verifier source decoded at each call** [confirmed]: `_verifier_source` (L2580) decodes a
+   separate compressed blob each time.
+5. **Luau handling is character-level, not AST based** [confirmed]: see §2. Correctness risk
+   for Luau input `not verified` beyond the constructs noted in §2.
+6. **Two Luau front-ends with unknown overlap** [confirmed existence, overlap `not verified`]:
+   Python scanner (L4168–5450) and embedded Lua module `_LUAF_B64` (L4423).
+7. **Duplicated import of `re`** [confirmed]: L11 and L4168.
+8. **Import-time hard dependency on `lupa`** [confirmed]: L21–24. Affects `--help` too.
+9. **Monolith** [confirmed]: one file of 9,889 lines. Roughly 3,000 lines are `_lph_*`
+   generators; the Luau front-end and CLI add thousands more.
+10. **Regex-based analysis** [confirmed]: `_AUTO_*` patterns (L2607–2784) and `LUAU_MARKERS`
+    (L3511). False positive and false negative rates `not verified`.
 
 ---
 
-## 6. Legacy -> new component mapping (planned, not implemented)
+## 7. Legacy → new component mapping (planned)
 
-| Legacy component | Lines | Planned new component | Notes |
+These are recommendations for the new project. They are not decisions and not part of
+the existing implementation.
+
+| Legacy component | Lines | Recommended new component | Status |
 |---|---|---|---|
-| `build_parser`, `main` | L8730, L9839 | `apps/cli` (`args.ts`, `index.ts`) | Keep general flags; executor flags see §4.3 |
-| `process_file` | L9068-9830 | `packages/orchestrator/pipeline.ts` | Split into stages |
-| `obfuscate`, `_run_pipeline` | L3338, L3426 | `packages/orchestrator/job-runner.ts` + native core | One runtime per job, not per pass |
-| `_load_modules`, `_BUNDLE` | L3251, L27 | Not carried over | Replace with pinned source of truth in repo |
-| `_BOOTSTRAP` | L2448 | Native core `engine/src/transforms` | Re-implement, do not copy |
-| `prometheus.parser` etc. (Lua) | in bundle | `native/luau-vendor` (official Luau AST) | Per spec, prefer official parser |
-| Presets and steps | L2592-3050 | `profiles/*.json` | Data only, validated by schema |
-| Luau front-end | L4168-5450, L4423 | Official Luau parser + AST | Remove regex scanners |
-| Packer v15 | L5483-8460 | `native/engine/src/packer` | Not started; see §4.2 |
-| Verifier | L2580-4080 | `native/engine/src/verifier` + harness | Reuse harness, no per-run subprocess |
-| `analyze*`, `_detect_*` | L2638-2790, L3540 | `native/engine/src/analysis` | Use AST |
-| Executor features | see §4.3 | Not migrated | Awaiting user decision |
+| `build_parser`, `main` | L8730, L9839 | CLI layer | recommendation |
+| `process_file` | L9068–9830 | Orchestration / pipeline stages | recommendation |
+| `obfuscate`, `_run_pipeline` | L3338, L3426 | Job runner; one runtime per job | recommendation |
+| `_load_modules`, `_BUNDLE` | L3251, L27 | Replace with versioned source files in the repo | recommendation |
+| `_BOOTSTRAP` | L2448 | Re-implement, do not copy | recommendation |
+| Prometheus parser, tokenizer, unparser (Lua) | in bundle | Official Luau front-end, if it fits the license and API | recommendation; evaluation needed |
+| Presets and steps | L2592–3050 | Profile data files, validated | recommendation |
+| Luau preprocessing | L4168–5450, L4423 | Replace with AST-based handling | recommendation |
+| Packer `lph` / `classic` | L5483–8460 | Reimplementation or replacement | recommendation; undecided |
+| Verifier | L2580–4080 | Reuse harness, avoid per-run child process | recommendation |
+| Static analysis | L2638–2790, L3540 | AST-based analysis | recommendation |
+| Executor-linked features | §4.2 | Per user decision | **blocked on user decision** |
 
 ---
 
-## 7. Unsupported or doubtful scenarios (from reading, not from running)
+## 8. Unsupported or doubtful scenarios
 
-- Luau syntax the regex scanners do not cover (not enumerated; not verified).
-- Lua 5.2, 5.3, 5.4 input: the legacy `--target` only accepts `auto`, `lua51`, `luau`.
-  Multi-version support is not present.
-- Very large inputs: `MAX_LOWER_BYTES = 4_000_000` (L3878) caps some paths; behaviour
-  above this cap is not verified.
-- Output that exceeds `size_budget_for` budgets falls back down the preset chain. The
-  fallback behaviour was not executed.
+Not exercised. Listed from reading only.
 
----
-
-## 8. Baseline status (not performed)
-
-- Selftests (`--selftest`): **not run** (`lupa` was not installed; installing it was out of
-  scope for this read-only audit).
-- Build time, memory, output size, and runtime overhead: **not measured**.
-- Verifier results: **not measured**.
+- Luau syntax outside what §2 rewrites: `not verified`.
+- Lua 5.2, 5.3, 5.4: not supported by the `--target` choices [confirmed]. The executor target
+  is described separately in §0.
+- Inputs above `MAX_LOWER_BYTES = 4_000_000` (L3878): behaviour above the cap `not verified`.
+- Output over the size budget falls back down the preset chain: `not verified`.
 
 ---
 
-## 9. Migration plan (summary)
+## 9. Baseline status
 
-1. Get user decision on §4.3 (executor and deployment features) before any design work.
-2. Stage A baseline: install `lupa` in a throwaway environment, run `--selftest` and
-   `--list-presets`, record size and time for a fixed sample set. Fill in §8.
-3. Build a call graph of the Python file (AST-based) to confirm the §4.4 remove candidates.
-4. Implement the TypeScript CLI and native parse/emit slice per spec phases B-C, using the
-   official Luau parser.
-5. Re-implement transforms one at a time with regression tests (spec phase D).
-6. Packer and VM work (spec phases E-F) only after §4.3 is decided.
+- Selftests (`--selftest`): **not run**.
+- Build time, peak memory, output size, runtime overhead: **not measured**.
+- Verifier outcomes on any sample: **not measured**.
+- Lupa availability in the environment: **not checked**.
+
+No performance claim in this document is backed by a measurement.
 
 ---
 
-## 10. Open questions for the user
+## 10. Next steps (recommendations)
 
-- Confirm whether executor-specific features (§4.3) are in scope. Current assumption: no.
-- Confirm the default branding (`Neverluse`, Discord link) should not be carried over.
-- Confirm the Lua version scope (spec asks for 5.1-5.4 plus Luau; legacy only has 5.1 and Luau).
+1. The user decides the category-B items in §4.2, with a stated rationale for each one they
+   keep.
+2. Establish a baseline in a separate environment: install `lupa` there, run `--selftest` and
+   `--list-presets`, and record size and time for a fixed sample set. Fill in §9.
+3. Build an AST-based call graph of the legacy file to confirm or reject the items in §5.3.
+4. Evaluate whether the official Luau front-end meets the project's needs (license, API,
+   build). Do not assume it is adopted.
+
+---
+
+## 11. Open questions
+
+- Which category-B items does the user want in the new project, and on what rationale?
+- Should the default branding (`Neverluse` and the Discord link) be carried over? Current
+  assumption: no.
+- Which Lua versions are in scope beyond the executor target? The legacy file supports only
+  Lua 5.1 and a Luau subset.
