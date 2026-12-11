@@ -1,7 +1,7 @@
 # Legacy audit: `obfuscation(1).txt`
 
 Scope: a read-only audit of the legacy single-file Python obfuscator (9,889 lines, ~588 KB).
-No code was executed, no selftests were run, and `lupa` was not installed. Anything
+No code from the legacy file was executed and no selftests were run. Anything
 marked **not verified** was only inferred from reading the source.
 
 Source file attached by the user: `obfuscation.txt` (copy kept outside the repo in `/tmp/arena-coding-uploads/`).
@@ -145,7 +145,7 @@ target is Roblox executor scripts, so these need an explicit decision before any
 
 - `COST_AWARE = False` (L2590) is referenced 7 times. Usage not verified in detail.
 - `--analyze` vs `analyze_auto` overlap. Not verified which path is the live one.
-- `_arith`/`lph_arith_encode` (L7911 area): referenced only via `LphRangeEnc` (2 refs).
+- `lph_arith_encode` (L7911): referenced only via the `LphRangeEnc` class (2 refs in total).
   Not verified whether it is live.
 
 Per the spec, nothing is removed without a call graph and a test that proves it unused.
@@ -217,8 +217,8 @@ Per the spec, nothing is removed without a call graph and a test that proves it 
 
 ## 8. Baseline status (not performed)
 
-- Selftests (`--selftest`): **not run** (no `lupa` available in this environment, and
-  installing it was out of scope for this audit).
+- Selftests (`--selftest`): **not run** (`lupa` was not installed; installing it was out of
+  scope for this read-only audit).
 - Build time, memory, output size, and runtime overhead: **not measured**.
 - Verifier results: **not measured**.
 
